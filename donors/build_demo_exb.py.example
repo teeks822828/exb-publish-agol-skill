@@ -1,0 +1,634 @@
+r"""DEMO step 3: one-page dark analytics dashboard (Web Experience) on AGOL.
+
+Widgets: map (left) | donut by status | bar avg condition by asset type |
+monthly temporal column | Critical-inspections table | team + date-range
+GROUP filters (charts+table+map) | map-selection -> table filter action.
+
+Canonical shapes cloned from the proven Enterprise donor, versions bumped to
+the live AGOL EXB version. EXB_DRY_RUN=1 writes dryrun_config.json only.
+
+Run: propy.bat build_demo_exb.py
+"""
+import copy
+import json
+import os
+import tempfile
+import time
+
+from arcgis.gis import GIS
+
+try:
+    HERE = os.path.dirname(os.path.abspath(__file__))
+except NameError:
+    HERE = r"C:\path\to\this\folder"  # fallback when pasted into the Pro Python window
+
+IDS = json.load(open(os.path.join(HERE, "demo_ids.json"), encoding="utf-8"))
+LAYER_ITEM = IDS["layer_item"]
+WEBMAP_ITEM = IDS["webmap_item"]
+
+APP_TITLE = "DEMO — City Asset Inspections Dashboard"
+TAGS = "demo,city asset inspections"
+SNIPPET = "DEMO dashboard on fake data. Safe to delete."
+FOLDER = "DEMO City Asset Inspections"
+
+EXB_VERSION = "1.21.0"          # verified live on AGOL 2026-07-14
+DRY_RUN = os.environ.get("EXB_DRY_RUN") == "1"
+
+DONOR_CACHE = r"C:\app\dashboard_vrp\exb\donor_e72e0bd41a904aa0a295477cca7e0132.json"
+DONOR = json.load(open(DONOR_CACHE, encoding="utf-8"))
+DONOR_PIE, DONOR_SERIAL = "widget_239", "widget_354"
+DONOR_OUTPUT_DS, DONOR_TEXT = "widget_239_output", "widget_2"
+DONOR_MAP, DONOR_TABLE = "widget_185", "widget_386"
+
+GREEN, AMBER, RED = "#2ECC71", "#F5A623", "#E74C3C"
+TEAL, BLUE = "#4DB6AC", "#5B9BD5"
+DARK_BG, PANEL_BG = "#181818", "#232323"
+TXT_HI, TXT_MID, TXT_LO, GRID = "#E8E8E8", "#CFCFCF", "#BDBDBD", "#3A3A3A"
+
+# =========================================================
+# CONNECT + SOURCES
+# =========================================================
+gis = GIS("pro")
+PORTAL_URL = gis.url.rstrip("/")
+print("Portal:", PORTAL_URL, "| user:", gis.users.me.username,
+      "| DRY RUN" if DRY_RUN else "")
+if ".arcgis.com" not in PORTAL_URL:
+    raise SystemExit("not AGOL: " + PORTAL_URL)
+
+ESRI2JIMU = {
+    "esriFieldTypeOID": "NUMBER", "esriFieldTypeInteger": "NUMBER",
+    "esriFieldTypeSmallInteger": "NUMBER", "esriFieldTypeDouble": "NUMBER",
+    "esriFieldTypeSingle": "NUMBER", "esriFieldTypeString": "STRING",
+    "esriFieldTypeDate": "DATE", "esriFieldTypeGlobalID": "STRING",
+    "esriFieldTypeGUID": "STRING",
+}
+
+
+class Src:
+    def __init__(self, key, item_id, ds_id, where_value=None):
+        self.key = key
+        self.item = gis.content.get(item_id)
+        if not self.item:
+            raise SystemExit(f"item not found: {item_id}")
+        self.lyr = self.item.layers[0]
+        self.layer_id = str(self.lyr.properties.id)
+        self.url = self.lyr.url
+        self.fs_url = self.item.url
+        self.geometry = getattr(self.lyr.properties, "geometryType", None)
+        self.fields = [dict(f) for f in self.lyr.properties.fields]
+        self.by_name = {f["name"]: f for f in self.fields}
+        self.oid = next(f["name"] for f in self.fields
+                        if f["type"] == "esriFieldTypeOID")
+        self.ds_id = ds_id
+        self.layer_ds = f"{ds_id}-{self.layer_id}"
+        self.where_value = where_value  # (field, value) fixed scope
+        print(f"{key}: {self.url}"
+              f"{' | ' + '='.join(where_value) if where_value else ''}")
+
+    def alias(self, name):
+        return self.by_name[name].get("alias") or name
+
+    def jimu_field(self, f, visible=False):
+        return {"jimuName": f["name"], "name": f["name"],
+                "type": ESRI2JIMU.get(f["type"], "STRING"),
+                "esriType": f["type"], "alias": f.get("alias") or f["name"],
+                "format": None,
+                "visible": visible, "editable": False, "editAuthority": False}
+
+    def use_ds(self, xfields):
+        return [{"dataSourceId": self.layer_ds, "mainDataSourceId": self.layer_ds,
+                 "rootDataSourceId": self.ds_id, "fields": xfields}]
+
+    def child_json(self):
+        child = {"id": self.layer_ds, "type": "FEATURE_LAYER",
+                 "sourceLabel": self.item.title, "url": self.url,
+                 "layerId": self.layer_id,
+                 "portalUrl": PORTAL_URL, "itemId": self.item.id}
+        if self.geometry:
+            child["geometryType"] = self.geometry
+        if self.where_value:
+            fld, val = self.where_value
+            child["query"] = {
+                "id": "default", "label": f"{self.item.title} ({val})",
+                "where": {
+                    "logicalOperator": "AND",
+                    "parts": [{
+                        "type": "SINGLE", "jimuFieldName": fld,
+                        "operator": "STRING_OPERATOR_IS",
+                        "valueOptions": {
+                            "isValid": True, "sourceType": "USER_INPUT",
+                            "inputEditor": "TEXT_BOX",
+                            "value": [{"value": val, "label": val}]},
+                        "displayType": "NONE", "askForValueOptions": None,
+                        "displayLabel": None, "caseSensitive": False}],
+                    "sql": f"LOWER({fld}) = '{val.lower()}'",
+                    "displaySQL": f"({fld} = '{val}')"}}
+        return child
+
+    def root_json(self):
+        return {"id": self.ds_id, "type": "FEATURE_SERVICE",
+                "sourceLabel": self.item.title,
+                "itemId": self.item.id, "portalUrl": PORTAL_URL,
+                "url": self.fs_url,
+                "childDataSourceJsons": {self.layer_id: self.child_json()}}
+
+
+INSP = Src("insp", LAYER_ITEM, "dataSource_1")
+CRIT = Src("critical", LAYER_ITEM, "dataSource_3",
+           where_value=("status", "Critical"))
+
+for f in ("inspection_id", "asset_type", "status", "inspection_date", "team",
+          "condition_score", "repair_cost_estimate"):
+    assert f in INSP.by_name, f"field missing on layer: {f}"
+
+# web map DS
+DS_MAP = "dataSource_2"
+MAP_OPS_ID = "inspections_0"     # ops layer id written into the DEMO web map
+MAP_CHILD = f"{DS_MAP}-{MAP_OPS_ID}"
+wm_item = gis.content.get(WEBMAP_ITEM)
+assert wm_item, "web map missing"
+
+data_sources = {INSP.ds_id: INSP.root_json(), CRIT.ds_id: CRIT.root_json()}
+data_sources[DS_MAP] = {
+    "id": DS_MAP, "type": "WEB_MAP", "sourceLabel": wm_item.title,
+    "itemId": WEBMAP_ITEM, "portalUrl": PORTAL_URL,
+    "childDataSourceJsons": {
+        MAP_OPS_ID: {"id": MAP_CHILD, "type": "FEATURE_LAYER",
+                     "sourceLabel": "Asset inspections", "url": INSP.url,
+                     "layerId": INSP.layer_id, "geometryType": INSP.geometry,
+                     "portalUrl": PORTAL_URL, "itemId": INSP.item.id}},
+}
+
+
+def map_child_use(fields=None):
+    u = {"dataSourceId": MAP_CHILD, "mainDataSourceId": MAP_CHILD,
+         "rootDataSourceId": DS_MAP}
+    if fields is not None:
+        u["fields"] = fields
+    return u
+
+
+# =========================================================
+# WIDGETS
+# =========================================================
+PIE_DONOR = DONOR["widgets"][DONOR_PIE]
+SERIAL_DONOR = DONOR["widgets"][DONOR_SERIAL]
+OUTPUT_DS_DONOR = DONOR["dataSources"][DONOR_OUTPUT_DS]
+
+widgets, slots = {}, {}
+_n = [0]
+
+
+def new_wid():
+    _n[0] += 1
+    return f"widget_{_n[0]}"
+
+
+def set_text_color(node, color):
+    if isinstance(node, dict) and isinstance(node.get("content"), dict) \
+            and "color" in node["content"]:
+        node["content"]["color"] = color
+
+
+def darken_chart(wc):
+    """Cosmetic-only dark restyle of a webChart (never touches query keys)."""
+    wc["background"] = PANEL_BG
+    set_text_color(wc.get("title") or {}, TXT_HI)
+    lg = wc.get("legend") or {}
+    set_text_color(lg.get("title") or {}, TXT_MID)
+    body = lg.get("body")
+    if isinstance(body, dict):
+        set_text_color(body, TXT_MID)
+        if "color" in body:
+            body["color"] = TXT_MID
+    for ax in wc.get("axes", []):
+        set_text_color(ax.get("labels") or {}, TXT_LO)
+        set_text_color(ax.get("title") or {}, TXT_LO)
+        grid = ax.get("grid")
+        if isinstance(grid, dict) and "color" in grid:
+            grid["color"] = GRID
+        ls = ax.get("lineSymbol")
+        if isinstance(ls, dict) and "color" in ls:
+            ls["color"] = GRID
+    for s in wc.get("series", []):
+        dl = s.get("dataLabels")
+        if isinstance(dl, dict):
+            set_text_color(dl, TXT_MID)
+
+
+def add_output_ds(wid, src, xfield, label, stat_field, stat_esri_type):
+    out = copy.deepcopy(OUTPUT_DS_DONOR)
+    out["id"] = f"{wid}_output"
+    out["label"] = label + " statistics"
+    # NEVER a "fields" key on originDataSources (mobile-convert freeze)
+    out["originDataSources"] = [{
+        "dataSourceId": src.layer_ds, "mainDataSourceId": src.layer_ds,
+        "rootDataSourceId": src.ds_id}]
+    sch = out["schema"]
+    sch["label"] = label + " statistics"
+    gk = next(k for k in sch["fields"]
+              if k != "__outputid__" and not k.startswith("count_"))
+    old_group = sch["fields"].pop(gk)
+    esri = src.by_name[xfield]["type"]
+    sk = next(k for k in sch["fields"] if k.startswith("count_"))
+    old_stat = sch["fields"].pop(sk)
+    sch["fields"][xfield] = {**old_group, "jimuName": xfield, "name": xfield,
+                             "alias": src.alias(xfield),
+                             "originFields": [xfield],
+                             "type": ESRI2JIMU.get(esri, "STRING"),
+                             "esriType": esri}
+    sch["fields"][stat_field] = {**old_stat, "jimuName": stat_field,
+                                 "name": stat_field, "alias": stat_field,
+                                 "type": "NUMBER", "esriType": stat_esri_type}
+    data_sources[out["id"]] = out
+
+
+def base_chart(donor, label, xfield, src, stat):
+    stat_type, stat_on, stat_out = stat
+    wid = new_wid()
+    w = copy.deepcopy(donor)
+    w["id"], w["label"] = wid, label
+    w["version"] = EXB_VERSION
+    w.pop("layouts", None)
+    w.pop("style", None)
+    w.pop("enableDataAction", None)
+    w["config"].pop("messages", None)
+    w["config"].pop("options", None)
+    w["config"].setdefault("tools", {})["cursorEnable"] = True
+    wc = w["config"]["webChart"]
+    q = wc["dataSource"]["query"]
+    q["groupByFieldsForStatistics"] = [xfield]
+    q["outStatistics"] = [{"statisticType": stat_type,
+                           "onStatisticField": stat_on,
+                           "outStatisticFieldName": stat_out}]
+    q.pop("where", None)
+    wc["series"] = wc["series"][:1]
+    s = wc["series"][0]
+    s["x"], s["y"], s["id"], s["name"] = xfield, stat_out, stat_on, stat_on
+    s.pop("query", None)
+    wc.setdefault("orderOptions", {})["orderByFields"] = [f"{xfield} ASC"]
+    wc.setdefault("legend", {})["visible"] = True
+    if wc.get("title", {}).get("content"):
+        wc["title"]["content"]["text"] = label
+        wc["title"]["visible"] = True
+    w["useDataSources"] = src.use_ds([xfield, src.oid] +
+                                     ([stat_on] if stat_on != src.oid else []))
+    w["outputDataSources"] = [f"{wid}_output"]
+    add_output_ds(wid, src, xfield, label, stat_out,
+                  "esriFieldTypeDouble" if stat_type != "count"
+                  else "esriFieldTypeInteger")
+    widgets[wid] = w
+    slots[f"chart:{label}"] = wid
+    return w
+
+
+def build_chart(spec):
+    src = spec["src"]
+    stat = spec.get("stat") or ("count", src.oid, f"count_of_{src.oid}")
+    if spec["kind"] == "donut":
+        w = base_chart(PIE_DONOR, spec["label"], spec["field"], src, stat)
+        s = w["config"]["webChart"]["series"][0]
+        donor_slice = copy.deepcopy(s["slices"][0]) if s.get("slices") else None
+        s["slices"] = []
+        for sid, slabel, colour in spec["slices"]:
+            sl = copy.deepcopy(donor_slice)
+            sl["sliceId"], sl["label"] = sid, slabel
+            sl["fillSymbol"]["color"] = colour
+            s["slices"].append(sl)
+        s["innerRadius"] = 60
+        w["config"]["template"] = "donut"
+        w["config"]["webChart"]["id"] = "donut"
+    else:
+        w = base_chart(SERIAL_DONOR, spec["label"], spec["field"], src, stat)
+        rotated = spec["kind"] == "bar"
+        w["config"]["template"] = "bar" if rotated else "column"
+        wc = w["config"]["webChart"]
+        wc["rotated"] = rotated
+        wc["id"] = w["config"]["template"]
+        wc["stackedType"] = "sideBySide"
+        s = wc["series"][0]
+        s["hideOversizedStackedLabels"] = False
+        s["fillSymbol"]["color"] = spec.get("color", BLUE)
+        s["binTemporalData"] = bool(spec.get("temporal"))
+        if len(wc.get("axes", [])) > 1:
+            wc["axes"][1]["valueFormat"]["intlOptions"][
+                "maximumFractionDigits"] = 1 if stat[0] == "avg" else 0
+        if spec.get("temporal"):
+            s.update({"timeIntervalSize": 1,
+                      "timeIntervalUnits": "esriTimeUnitsMonths",
+                      "timeAggregationType": "equalIntervalsFromStartTime",
+                      "trimIncompleteTimeInterval": False,
+                      "nullPolicy": "null",
+                      # EXB >= 1.21 reads ONLY this key (trap 4b)
+                      "temporalBinning": {"size": 1, "unit": "months"}})
+            wc["axes"][0]["valueFormat"] = {"type": "date", "intlOptions": {}}
+    darken_chart(w["config"]["webChart"])
+
+
+build_chart(dict(kind="donut", label="Inspections by status", field="status",
+                 src=INSP,
+                 slices=[("Passed", "Passed", GREEN),
+                         ("Needs Attention", "Needs Attention", AMBER),
+                         ("Critical", "Critical", RED)]))
+build_chart(dict(kind="bar", label="Avg condition score by asset type",
+                 field="asset_type", src=INSP, color=TEAL,
+                 stat=("avg", "condition_score", "avg_condition_score")))
+build_chart(dict(kind="column", label="Inspections per month",
+                 field="inspection_date", src=INSP, color=BLUE,
+                 temporal="months"))
+
+# ---- title (lives in the header)
+w_title = copy.deepcopy(DONOR["widgets"][DONOR_TEXT])
+tid = new_wid()
+w_title["id"], w_title["label"] = tid, "Title"
+w_title["version"] = EXB_VERSION
+w_title.pop("layouts", None)
+w_title.pop("useDataSources", None)
+w_title["config"]["text"] = (
+    '<p><strong style="color: #FFFFFF; font-size: 18px;">City Asset '
+    'Inspections</strong><span style="color: #9E9E9E; font-size: 13px;">'
+    '&nbsp;&nbsp;DEMO &#8212; fictional data</span></p>')
+w_title["config"].setdefault("style", {})["color"] = TXT_HI
+widgets[tid] = w_title
+slots["title"] = tid
+
+# ---- map (left)
+w_map = copy.deepcopy(DONOR["widgets"][DONOR_MAP])
+mid = new_wid()
+w_map["id"], w_map["label"] = mid, "Map"
+w_map["version"] = EXB_VERSION
+w_map["layouts"] = {"MapFixedLayout": {"LARGE": "layout_map",
+                                       "MEDIUM": "layout_map_m",
+                                       "SMALL": "layout_map_s"}}
+w_map["config"]["initialMapDataSourceID"] = DS_MAP
+w_map["useDataSources"] = [{"dataSourceId": DS_MAP, "mainDataSourceId": DS_MAP}]
+widgets[mid] = w_map
+slots["map"] = mid
+
+# ---- table: Critical inspections (own DS scoped to status='Critical')
+TABLE_FIELDS = ["inspection_id", "asset_type", "team", "inspection_date",
+                "condition_score", "repair_cost_estimate"]
+w_tbl = copy.deepcopy(DONOR["widgets"][DONOR_TABLE])
+tbid = new_wid()
+w_tbl["id"], w_tbl["label"] = tbid, "Critical inspections"
+w_tbl["version"] = EXB_VERSION
+w_tbl.pop("layouts", None)
+w_tbl.pop("outputDataSources", None)
+lc = copy.deepcopy(w_tbl["config"]["layersConfig"][0])
+lc["id"] = f"{CRIT.layer_ds}-1"
+lc["name"] = "Critical inspections"
+lc["useDataSource"] = {"dataSourceId": CRIT.layer_ds,
+                       "mainDataSourceId": CRIT.layer_ds,
+                       "rootDataSourceId": CRIT.ds_id, "fields": TABLE_FIELDS}
+lc["allFields"] = [CRIT.jimu_field(f) for f in CRIT.fields]
+lc["tableFields"] = [CRIT.jimu_field(CRIT.by_name[x], visible=True)
+                     for x in TABLE_FIELDS]
+lc["searchFields"] = [f for f in lc.get("searchFields", []) if f in CRIT.by_name]
+lc.pop("updateText", None)
+hfs = lc.get("headerFontSetting")
+if isinstance(hfs, dict) and "color" in hfs:
+    hfs["color"] = TXT_HI
+w_tbl["config"]["layersConfig"] = [lc]
+w_tbl["useDataSources"] = [lc["useDataSource"]]
+widgets[tbid] = w_tbl
+slots["table"] = tbid
+
+# ---- filter: GROUP items spanning charts DS + critical DS + map layer DS
+GROUP_ICON = {
+    "svg": ('<svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox='
+            '"0 0 16 16"><path fill="#000" fill-rule="evenodd" d="M14 0H0v1.'
+            '207l5.5 5.5v4.5l2.146 2.147A.5.5 0 0 0 8.5 13V6.707l5.5-5.5zM6.'
+            '5 6.293 1.207 1h11.586L7.5 6.293v5.5l-1-1z" clip-rule="evenodd">'
+            '</path><path fill="#000" d="M15 2.793V2h1v1.207l-4.5 4.5V15.5a.'
+            '5.5 0 0 1-.854.354L10 15.207v-1.414l.5.5v-7z"></path></svg>'),
+    "properties": {"color": "", "filename": "Group filter",
+                   "originalName": "filter-group.svg", "inlineSvg": True,
+                   "size": 14},
+}
+
+FILTER_TARGETS = [
+    (INSP.layer_ds, INSP.layer_ds, INSP.ds_id),
+    (CRIT.layer_ds, CRIT.layer_ds, CRIT.ds_id),
+    (MAP_CHILD, MAP_CHILD, DS_MAP),
+]
+
+
+def group_filter_item(name, field, clause):
+    return {
+        "type": "GROUP", "name": name,
+        "useDataSources": [{"dataSourceId": d, "mainDataSourceId": m,
+                            "rootDataSourceId": r, "fields": [field]}
+                           for d, m, r in FILTER_TARGETS],
+        "icon": copy.deepcopy(GROUP_ICON),
+        "sqlExprObjForGroup": [
+            {"dataSourceId": FILTER_TARGETS[0][0], "fieldList": [field],
+             "logicalOperator": "AND", "clause": clause}] + [
+            {"dataSourceId": d, "fieldList": [field], "logicalOperator": "AND"}
+            for d, _, _ in FILTER_TARGETS[1:]],
+        "autoApplyWhenWidgetOpen": False,
+        "collapseFilterExprs": False,  # always-open: expanded items clip (trap 10b)
+    }
+
+
+team_clause = {
+    "type": "SINGLE", "jimuFieldName": "team",
+    "operator": "STRING_OPERATOR_IS",
+    "displayType": "USE_ASK_FOR_VALUE",
+    "askForValueOptions": {"label": None, "display": "BLOCK", "hint": "",
+                           "cascade": None},
+    "displayLabel": None,
+    "valueOptions": {"isValid": True, "sourceType": "UNIQUE",
+                     "inputEditor": "SIMPLE_SELECT", "value": None},
+}
+date_clause = {
+    "type": "SINGLE", "jimuFieldName": "inspection_date",
+    "operator": "DATE_OPERATOR_IS_BETWEEN",
+    "displayType": "USE_ASK_FOR_VALUE",
+    "askForValueOptions": {"label": None, "display": "BLOCK", "hint": "",
+                           "cascade": None},
+    "displayLabel": None,
+    "valueOptions": {"isValid": True, "sourceType": "USER_INPUT",
+                     "inputEditor": "DOUBLE_DATE_PICKER", "value": None},
+}
+
+fid = new_wid()
+widgets[fid] = {
+    "uri": "widgets/common/filter/", "version": EXB_VERSION,
+    "label": "Filters", "id": fid,
+    "config": {"logicalOperator": "AND",
+               "filterItems": [group_filter_item("Team", "team", team_clause),
+                               group_filter_item("Inspection date",
+                                                 "inspection_date",
+                                                 date_clause)],
+               "arrangeType": "BLOCK", "triggerType": "TOGGLE",
+               "omitInternalStyle": False, "resetAll": False,
+               "turnOffAll": False},
+    "useDataSources": [{"dataSourceId": d, "mainDataSourceId": m,
+                        "rootDataSourceId": r,
+                        "fields": ["team", "inspection_date"]}
+                       for d, m, r in FILTER_TARGETS],
+}
+slots["filter"] = fid
+
+# ---- message action: map selection filters the Critical table
+messageConfigs = {
+    "messageConfig_1": {
+        "id": "messageConfig_1", "widgetId": mid,
+        "messageType": "DATA_RECORDS_SELECTION_CHANGE",
+        "actions": [{
+            "actionId": f"{tbid}-filter-{int(time.time() * 1000)}",
+            "widgetId": tbid, "messageWidgetId": mid, "actionName": "filter",
+            "config": {
+                "useAnyTriggerData": False,
+                "messageUseDataSource": map_child_use(["inspection_id"]),
+                "actionUseDataSource": {
+                    "dataSourceId": CRIT.layer_ds,
+                    "mainDataSourceId": CRIT.layer_ds,
+                    "rootDataSourceId": CRIT.ds_id,
+                    "fields": ["inspection_id"]},
+                "sqlExprObj": None, "enabledDataRelationShip": True,
+                "connectionType": "SET_CUSTOM_FIELDS"},
+            "version": EXB_VERSION,
+            "useDataSources": [map_child_use(["inspection_id"]),
+                               {"dataSourceId": CRIT.layer_ds,
+                                "mainDataSourceId": CRIT.layer_ds,
+                                "rootDataSourceId": CRIT.ds_id,
+                                "fields": ["inspection_id"]}]}],
+    },
+}
+
+# =========================================================
+# LAYOUTS + PAGE (dark, single page; filter LAST in order = on top)
+# =========================================================
+
+
+def entry(widget_id, left, top, width, height):
+    return {"type": "WIDGET", "widgetId": widget_id,
+            "bbox": {"left": f"{left}%", "top": f"{top}%",
+                     "width": f"{width}%", "height": f"{height}%",
+                     "right": f"{round(100 - left - width, 2)}%",
+                     "bottom": f"{round(100 - top - height, 2)}%"},
+            "setting": {"autoProps": {"left": False, "right": True,
+                                      "top": False, "bottom": True},
+                        "vCenter": False, "hCenter": False,
+                        "effect": {"SCROLL_IN": {"type": "NONE",
+                                                 "option": {"direction": None}}}}}
+
+
+PLACEMENTS = [
+    ("map",                                    0.5,  1,   32,   98),
+    ("chart:Inspections by status",           33.5,  9,   20,   40),
+    ("chart:Avg condition score by asset type", 54, 9,    22.5, 40),
+    ("chart:Inspections per month",             77, 9,    22.5, 40),
+    ("table",                                 33.5, 50.5, 66,   48.5),
+    ("filter",                                33.5,  1,   66,    7),  # last=top
+]
+
+
+def layout_from(placements):
+    content = {}
+    for i, (slot, left, top, width, height) in enumerate(placements):
+        content[str(i)] = entry(slots[slot], left, top, width, height)
+    return {"type": "FIXED", "content": content,
+            "order": [str(i) for i in range(len(placements))]}
+
+
+header_layout = {"type": "FIXED",
+                 "content": {"0": entry(slots["title"], 1.5, 18, 70, 64)},
+                 "order": ["0"]}
+
+# chart-free mobile layouts, pre-authored so the racy conversion never runs
+mobile = {"0": entry(slots["map"], 0, 1, 100, 45),
+          "1": entry(slots["table"], 0, 47, 100, 52),
+          "2": entry(slots["filter"], 2, 1.5, 60, 6)}
+mobile_order = ["0", "1", "2"]
+
+config = {
+    "exbVersion": EXB_VERSION, "originExbVersion": EXB_VERSION,
+    "mainSizeMode": "LARGE",
+    "theme": "themes/dark/",
+    "template": "blank",
+    "forBuilderAttributes": {"lockLayout": False},
+    "attributes": {"portalUrl": PORTAL_URL},
+    "sharedThemeVariables": copy.deepcopy(DONOR.get("sharedThemeVariables", {})),
+    "widgetsManifest": {},
+    "pages": {"page_0": {"id": "page_0", "type": "NORMAL",
+                         "mode": "FIT_WINDOW",
+                         "layout": {"LARGE": "layout_0",
+                                    "MEDIUM": "layout_0_m",
+                                    "SMALL": "layout_0_s"},
+                         "isDefault": True, "isVisible": True,
+                         "label": "Dashboard", "header": True,
+                         "footer": False,
+                         "bodyBackgroundColor": DARK_BG}},
+    "pageStructure": [{"page_0": []}],
+    "header": {"layout": {"LARGE": "layout_hdr"}, "height": {"LARGE": 50},
+               "backgroundColor": "#101010"},
+    "layouts": {"layout_0": layout_from(PLACEMENTS),
+                "layout_0_m": {"type": "FIXED",
+                               "content": copy.deepcopy(mobile),
+                               "order": list(mobile_order)},
+                "layout_0_s": {"type": "FIXED",
+                               "content": copy.deepcopy(mobile),
+                               "order": list(mobile_order)},
+                "layout_hdr": header_layout,
+                "layout_map": {"type": "FIXED", "label": "Map FixedLayout",
+                               "content": {}, "order": []},
+                "layout_map_m": {"type": "FIXED", "label": "Map FixedLayout",
+                                 "content": {}, "order": []},
+                "layout_map_s": {"type": "FIXED", "label": "Map FixedLayout",
+                                 "content": {}, "order": []}},
+    "widgets": widgets,
+    "views": {}, "sections": {}, "dialogs": {},
+    "messageConfigs": messageConfigs,
+    "dataSources": data_sources,
+    "timestamp": int(time.time() * 1000),
+}
+
+# ---- asserts: canonical chart contract + zero donor field leftovers
+for wid, w in widgets.items():
+    if "common/chart" not in w.get("uri", ""):
+        continue
+    wc = w["config"]["webChart"]
+    assert len(wc["series"]) == 1
+    assert "query" not in wc["series"][0]
+    assert "where" not in wc["dataSource"]["query"]
+    assert wc["orderOptions"]["orderByFields"] == \
+        [f"{wc['dataSource']['query']['groupByFieldsForStatistics'][0]} ASC"]
+    for out in w["outputDataSources"]:
+        assert all("fields" not in o
+                   for o in data_sources[out]["originDataSources"])
+
+leaks = [f for f in ("at_location", "task_date", "issue_type", "rego_check",
+                     "officer", "task_processed", "routename", "team_name")
+         if f in json.dumps(widgets)]
+assert not leaks, f"donor field leftovers: {leaks}"
+print("asserts passed |", len(widgets), "widgets")
+
+cfg_text = json.dumps(config)
+
+# =========================================================
+# CREATE ITEM (or dry run)
+# =========================================================
+if DRY_RUN:
+    out = os.path.join(HERE, "dryrun_config.json")
+    open(out, "w", encoding="utf-8").write(cfg_text)
+    print("\nDRY RUN complete. Config:", out)
+    raise SystemExit(0)
+
+keywords = ["EXB Experience", "JavaScript", f"publishVersion:{EXB_VERSION}",
+            "Ready To Use", "status: Published", f"version:{EXB_VERSION}",
+            "Web Application", "Web Experience",
+            "Web Mapping Application", "Web Page", "Web Site"]
+app_item = gis.content.add({
+    "title": APP_TITLE, "type": "Web Experience", "typeKeywords": keywords,
+    "tags": TAGS, "snippet": SNIPPET, "text": cfg_text}, folder=FOLDER)
+tmp = os.path.join(tempfile.mkdtemp(), "config.json")
+open(tmp, "w", encoding="utf-8").write(cfg_text)
+app_item.resources.add(file=tmp, folder_name="config", file_name="config.json")
+app_url = f"https://experience.arcgis.com/experience/{app_item.id}"
+app_item.update(item_properties={"url": app_url})
+print("\nDONE")
+print("APP ITEM:", app_item.id)
+print("Viewer :", app_url)
+print("Builder:", f"https://experience.arcgis.com/builder/?id={app_item.id}")
